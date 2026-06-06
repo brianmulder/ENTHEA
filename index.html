@@ -63,6 +63,11 @@
     box-shadow:0 0 0 1px rgba(180,139,255,.25),0 6px 22px -8px rgba(180,139,255,.5)}
   .mode b{display:block;font-size:11px;letter-spacing:.1em}
   .mode span{font-size:8.5px;color:var(--dim);letter-spacing:.04em}
+  .mode .shader{display:none;margin-top:4px;font-size:7.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent2)}
+  .mode.shader-ready .shader,.mode.shader-fallback .shader,.mode.shader-full .shader{display:block}
+  .mode.shader-pending .shader{color:var(--dim)}
+  .mode.shader-fallback .shader{color:#ffcf7a}
+  .mode.shader-full .shader{color:#ff9ad5}
 
   input[type=range]{-webkit-appearance:none;width:100%;height:3px;border-radius:3px;background:linear-gradient(90deg,var(--accent),var(--accent2));outline:none;cursor:pointer}
   input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:15px;height:15px;border-radius:50%;background:#fff;
@@ -251,7 +256,7 @@
   </div>
 
   <div class="group">
-    <div class="label">visionary state</div>
+    <div class="label">visionary state <span class="val" id="shaderV">split WebGL2</span></div>
     <div class="modes" id="modes"></div>
   </div>
 
@@ -2099,6 +2104,203 @@ void main(){
   frag=vec4(col,1.0);
 }`;
 
+/* ---- Compatibility fallbacks: keep the app alive on drivers that reject the full shader set ---- */
+const FIELD_FALLBACK = `#version 300 es
+${COMMON}
+uniform sampler2D uPrev; uniform float uReset;
+in vec2 vUv; out vec4 frag;
+void main(){
+  float n=hash21(vUv*vec2(211.0,379.0)+uTime*0.04);
+  float p=0.5+0.5*sin((vUv.x+vUv.y+uTime*0.06)*TAU);
+  frag=vec4(mix(n,p,0.35),0.0,0.0,1.0);
+}`;
+
+const COMPOSE_FALLBACK = `#version 300 es
+${COMMON}
+uniform sampler2D uScenePrev, uField;
+uniform float uFeedback, uFeedZoom, uFeedRot;
+in vec2 vUv; out vec4 frag;
+void main(){
+  vec2 uv=vUv, p=(uv-0.5)*vec2(uRes.x/uRes.y,1.0);
+  float r=length(p), a=atan(p.y,p.x);
+  float spokes=0.5+0.5*cos(a*max(2.0,uSym)+uTime*uSpeed);
+  float rings=0.5+0.5*cos((r*10.0+uCplx*20.0)-uTime*(0.7+uSpeed));
+  float drift=fbm(p*(2.0+uCplx*5.0)+vec2(uTime*0.05,-uTime*0.04),4);
+  vec3 col=PAL(fract(drift*0.5+rings*0.25+uTime*0.025+uHueShift),uPalette);
+  col*=0.30+0.95*mix(rings,spokes,0.35+0.35*uDose);
+  col+=PAL(fract(a/TAU+uTime*0.04),uPalette)*pow(max(0.0,1.0-r),2.0)*0.25;
+  col=mix(col, texture(uScenePrev,uv).rgb, clamp(uFeedback*0.55,0.0,0.86));
+  frag=vec4(col,1.0);
+}`;
+
+const PRESENT_FALLBACK = `#version 300 es
+${COMMON}
+uniform sampler2D uScene; uniform float uGrain, uChroma, uVignette, uSat;
+uniform sampler2D uTransTex; uniform float uTrans; uniform int uTransMode;
+in vec2 vUv; out vec4 frag;
+void main(){
+  vec2 p=vUv-0.5;
+  vec3 col=texture(uScene,vUv).rgb;
+  col=mix(vec3(dot(col,vec3(0.2126,0.7152,0.0722))),col,max(0.0,uSat));
+  col*=smoothstep(0.86,0.22,length(p));
+  col+=hash21(vUv*uRes+uTime)*uGrain*0.35;
+  frag=vec4(pow(clamp(col,0.0,1.0),vec3(0.4545)),1.0);
+}`;
+
+/* ============================== SPLIT COMPOSE SHADERS ============================== */
+const URL_FLAGS = new URLSearchParams(location.search);
+const USE_FULL_COMPOSE = URL_FLAGS.has('full'); // opt-in diagnostic path for the old monolithic shader
+const COMPOSE_UNIFORMS = `
+uniform sampler2D uScenePrev, uField;
+uniform float uFeedback, uFeedZoom, uFeedRot;
+in vec2 vUv; out vec4 frag;
+`;
+const COMPOSE_SHARED_FUNCS = ['warpToMouse','cortX','hexLocal','wallpaper'];
+const COMPOSE_MODE_FUNCS = [
+  ['formMode'],
+  ['neuralMode'],
+  ['turingMode'],
+  ['sacred'],
+  ['breathing'],
+  ['hyperspace','hyperspace3D'],
+  ['hyperbolic'],
+  ['entoptic'],
+  ['quasicrystal'],
+  ['cymatics'],
+  ['imageMode'],
+  ['voronoiMode'],
+  ['phasorMode'],
+  ['lizardMode'],
+  ['scopeMode'],
+  ['deMandelbox','fractalMode'],
+  ['particlesBg'],
+  ['cmulC','weierMode'],
+  ['cmul','cmulConj','blaschkeMode'],
+  ['cmul','mobius','mobDet','indraMode'],
+  ['arnoldWind','arnoldTongues'],
+  ['isPrimeI','gaussPrime','gaussMode'],
+  ['defectMode'],
+  ['pentaMode'],
+  ['lague','legP0','radialNL','orbitalMode'],
+  ['denomMode'],
+  ['waveMode'],
+  ['phaseportal'],
+  ['vortexMode'],
+];
+const COMPOSE_MODE_EXPR = [
+  'formMode(p,t)',
+  'neuralMode(p,t)',
+  'turingMode()',
+  'sacred(p,t)',
+  'breathing(p,t)',
+  '(uRay>0.5 ? hyperspace3D(p,t) : hyperspace(p,t))',
+  'hyperbolic(p,t)',
+  'entoptic(p,t)',
+  'quasicrystal(p,t)',
+  'cymatics(p,t)',
+  'imageMode(p,t)',
+  'voronoiMode(p,t)',
+  'phasorMode(p,t)',
+  'lizardMode(p,t)',
+  'scopeMode(p,t)',
+  'fractalMode(p,t)',
+  'particlesBg(p,t)',
+  'weierMode(p,t)',
+  'blaschkeMode(p,t)',
+  'indraMode(p,t)',
+  'arnoldTongues(p,t)',
+  'gaussMode(p,t)',
+  'defectMode(p,t)',
+  'pentaMode(p,t)',
+  'orbitalMode(p,t)',
+  'denomMode(p,t)',
+  'waveMode(p,t)',
+  'phaseportal(p,t)',
+  'vortexMode(p,t)',
+];
+const GLSL_FN_CACHE = new Map();
+function glslFunction(name){
+  if(GLSL_FN_CACHE.has(name)) return GLSL_FN_CACHE.get(name);
+  const re = new RegExp('(?:bool|float|int|vec[234]|mat[234]|void)\\s+'+name+'\\s*\\(');
+  const m = re.exec(COMPOSE);
+  if(!m) throw new Error('missing GLSL function '+name);
+  const start = m.index;
+  const bodyStart = COMPOSE.indexOf('{', start);
+  let depth=0, end=bodyStart;
+  for(; end<COMPOSE.length; end++){
+    const ch=COMPOSE[end];
+    if(ch==='{') depth++;
+    else if(ch==='}' && --depth===0){ end++; break; }
+  }
+  const src = COMPOSE.slice(start,end);
+  GLSL_FN_CACHE.set(name,src);
+  return src;
+}
+function composeMain(mode){
+  if(mode===2 || mode===13 || mode===14 || mode>=18) return `
+void main(){
+  vec2 p=(gl_FragCoord.xy-0.5*uRes)/uRes.y*2.4;
+  float t=uTime*uSpeed;
+  vec3 col = ${COMPOSE_MODE_EXPR[mode]};
+  if(uAsc>0.001){ col = mix(col, col + col.gbr*0.6, uAsc*0.22); col *= 1.0 + uAsc*0.15; }
+  frag=vec4(col,1.0);
+}`;
+  return `
+void main(){
+  vec2 p=(gl_FragCoord.xy-0.5*uRes)/uRes.y*2.4;
+  float t=uTime*uSpeed;
+  p *= 1.0 + uPulse*0.12*sin(uTime*uPulseRate);
+  p *= 1.0 - (uBeat*0.018 + uBeatPulse*0.035);
+  if(uAudio.z>0.001) p += uAudio.z*0.06*vec2(sin(p.y*4.0+uTime*1.3), cos(p.x*4.0+uTime*1.1));
+  if(uChoreo>0.5){
+    p *= 1.0 - uBands0.x*0.07;
+    p += uBands0.z*0.08*vec2(sin(p.y*6.0+uTime*2.2), cos(p.x*6.0+uTime*1.9));
+    p = rot(uBands0.w*0.22*sin(uTime*0.8))*p;
+    float rr=length(p)/2.4;
+    float wv=texture(uWaveform, vec2(clamp(rr,0.0,1.0),0.5)).r*2.0-1.0;
+    p += normalize(p+1e-4) * wv * 0.16 * uAudioAmt;
+  }
+  if(uShear>0.001){ p.x += uShear*0.55*sin(p.y*3.0 + t*1.7); p = rot(uShear*0.25*sin(t*0.6))*p; }
+  if(uBuild>0.001){ p *= 1.0 - uBuild*0.16; p = rot(uBuild*uBuild*1.0*sin(uTime*2.5))*p; }
+  if(uDrop>0.001){ p *= 1.0 - uDrop*0.16; }
+  p = wallpaper(p);
+  vec3 col = ${COMPOSE_MODE_EXPR[mode]};
+  if(uAudioAmt>0.001 && uMode!=14){
+    float rr=clamp(length(p)/2.4,0.0,1.0);
+    float sp=texture(uSpectrum, vec2(rr,0.5)).r;
+    col += PAL(fract(sp*0.6 + uCentroid*0.5 - uTime*0.04), uPalette) * sp*sp * uAudioAmt*0.5;
+  }
+  if(uChoreo>0.5 && uMode!=14){
+    float rr=length(p)/2.4;
+    float br=clamp(uBloomT,0.0,3.0);
+    float ring=smoothstep(0.11,0.0, abs(rr - br*0.7)) * exp(-br*2.2) * (0.6+uFlux);
+    col += PAL(fract(0.35 + uCentroid*0.4 + uTime*0.05), uPalette) * ring * 0.9;
+    col *= 1.0 + (p.x<0.0 ? uStereo.x : uStereo.y)*0.35;
+    col *= 1.0 + uBands0.x*0.25;
+    float sp2=texture(uSpectrum, vec2(clamp(rr,0.,1.),0.5)).r;
+    col = mix(col, PAL(fract(rr*1.2 - uTime*0.03), uPalette), sp2*0.22);
+    col += PAL(fract(rr*3.0 - uTime*0.1), uPalette) * (uBands1.x*0.30 + (uBands1.y+uBands1.z)*0.18) * (0.5+0.5*sin(rr*42.0));
+  }
+  col *= 1.0 + uAudio.x*0.16 + uAudio.y*0.18 + uBeat*0.14 + uBeatPulse*0.16;
+  if(uAsc>0.001){ col = mix(col, col + col.gbr*0.6, uAsc*0.22); col *= 1.0 + uAsc*0.15; }
+  if(uFeedback>0.001){
+    vec2 c=vUv-0.5; c=rot(uFeedRot)*(c*uFeedZoom);
+    col=max(col, texture(uScenePrev,c+0.5).rgb*uFeedback);
+  }
+  frag=vec4(col,1.0);
+}`;
+}
+function splitComposeSource(mode){
+  const names=[...COMPOSE_SHARED_FUNCS, ...(COMPOSE_MODE_FUNCS[mode]||COMPOSE_MODE_FUNCS[0])];
+  const seen=new Set(), funcs=[];
+  names.forEach(n=>{ if(!seen.has(n)){ seen.add(n); funcs.push(glslFunction(n)); } });
+  return `#version 300 es
+${COMMON}
+${COMPOSE_UNIFORMS}
+${funcs.join('\n\n')}
+${composeMain(mode)}`;
+}
+
 /* ============================== GL PLUMBING ============================== */
 function compile(type,src){
   const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
@@ -2107,16 +2309,45 @@ function compile(type,src){
     throw new Error('shader compile failed');
   } return s;
 }
-function program(fs){
+function program(name,fs){
   const p=gl.createProgram();
   gl.attachShader(p,compile(gl.VERTEX_SHADER,VERT));
   gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs));
   gl.bindAttribLocation(p,0,'aPos'); gl.linkProgram(p);
-  if(!gl.getProgramParameter(p,gl.LINK_STATUS)){ console.error(gl.getProgramInfoLog(p)); throw new Error('link failed'); }
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)){ console.error(name, gl.getProgramInfoLog(p)); throw new Error(name+' link failed'); }
   return p;
 }
-let progField, progCompose, progPresent;
-try{ progField=program(FIELD); progCompose=program(COMPOSE); progPresent=program(PRESENT); }
+function programCompat(name,primary,fallback){
+  try{ return program(name,primary); }
+  catch(e){
+    console.warn(name+' advanced shader failed; using compatibility fallback', e);
+    try{ return program(name+' fallback',fallback); }
+    catch(fallbackError){ console.error(name+' fallback failed', fallbackError); throw e; }
+  }
+}
+let progField, progPresent, progComposeFallback, progComposeFull=null;
+const progComposeByMode=[], composeFallbackModes=new Set();
+function composeProgramForMode(mode){
+  if(USE_FULL_COMPOSE) return progComposeFull;
+  if(progComposeByMode[mode]) return progComposeByMode[mode];
+  try{
+    progComposeByMode[mode]=program(`COMPOSE mode ${mode} · ${MODES[mode]?.id||'unknown'}`, splitComposeSource(mode));
+    composeFallbackModes.delete(mode);
+  }catch(e){
+    console.warn(`COMPOSE mode ${mode} failed; using compatibility shader`, e);
+    progComposeByMode[mode]=progComposeFallback;
+    composeFallbackModes.add(mode);
+  }
+  updateShaderUI(mode);
+  return progComposeByMode[mode];
+}
+try{
+  progField=programCompat('FIELD',FIELD,FIELD_FALLBACK);
+  progPresent=programCompat('PRESENT',PRESENT,PRESENT_FALLBACK);
+  progComposeFallback=program('COMPOSE compatibility',COMPOSE_FALLBACK);
+  if(USE_FULL_COMPOSE) progComposeFull=program('COMPOSE full',COMPOSE);
+  else composeProgramForMode(0);
+}
 catch(e){ const f=document.getElementById('fatal'); f.style.display='grid'; f.textContent='shader error — see console'; throw e; }
 
 const vao=gl.createVertexArray(); gl.bindVertexArray(vao);
@@ -2309,6 +2540,7 @@ function frame(){
   }
 
   // 2) compose
+  const progCompose=composeProgramForMode(S.mode);
   gl.useProgram(progCompose); gl.viewport(0,0,sceneW,sceneH);
   gl.bindFramebuffer(gl.FRAMEBUFFER,sceneB.fbo);
   setCommon(progCompose,sceneW,sceneH);
@@ -2368,7 +2600,7 @@ function autoJourney(dt){
 function buildUI(){
   const mc=document.getElementById('modes');
   MODES.forEach((m,i)=>{ const b=document.createElement('div'); b.className='mode'+(i===0?' active':''); b.dataset.i=i;
-    b.innerHTML=`<b>${m.name}</b><span>${m.sub}</span>`; b.onclick=()=>setMode(i); mc.appendChild(b); });
+    b.innerHTML=`<b>${m.name}</b><span>${m.sub}</span><span class="shader">queued</span>`; b.onclick=()=>setMode(i); mc.appendChild(b); });
   const pc=document.getElementById('palettes');
   PALETTES.forEach((p,i)=>{ const b=document.createElement('div'); b.className='pill'+(i===0?' active':''); b.dataset.i=i;
     b.textContent=p; b.onclick=()=>setPalette(i); pc.appendChild(b); });
@@ -2381,6 +2613,25 @@ function buildUI(){
   const dx=document.getElementById('dropfx');
   ['AUTO'].concat(DROP_FX.map(f=>f.glyph+' '+f.name)).forEach((label,i)=>{ const b=document.createElement('div'); b.className='pill'+(i===0?' active':''); b.dataset.i=i;
     b.textContent=label; b.onclick=()=>setDropFx(i); dx.appendChild(b); });
+  updateShaderUI(S.mode);
+}
+function shaderStatus(i){
+  if(USE_FULL_COMPOSE) return {label:'full', cls:'shader-full'};
+  if(composeFallbackModes.has(i)) return {label:'safe', cls:'shader-fallback'};
+  if(progComposeByMode[i]) return {label:'split', cls:'shader-ready'};
+  return {label:'queued', cls:'shader-pending'};
+}
+function updateShaderUI(activeMode){
+  document.querySelectorAll('#modes .mode').forEach((el,idx)=>{
+    const s=shaderStatus(idx);
+    el.classList.toggle('shader-ready',s.cls==='shader-ready');
+    el.classList.toggle('shader-full',s.cls==='shader-full');
+    el.classList.toggle('shader-fallback',s.cls==='shader-fallback');
+    el.classList.toggle('shader-pending',s.cls==='shader-pending');
+    const tag=el.querySelector('.shader'); if(tag) tag.textContent=s.label;
+  });
+  const active=shaderStatus(activeMode), lab=document.getElementById('shaderV');
+  if(lab) lab.textContent=USE_FULL_COMPOSE ? 'full WebGL2' : active.label==='safe' ? 'safe WebGL2' : active.label==='queued' ? 'queued WebGL2' : 'split WebGL2';
 }
 function setDropFx(i,silent){ S.dropFxSel=i; document.querySelectorAll('#dropfx .pill').forEach((e,idx)=>e.classList.toggle('active',idx===i));
   document.getElementById('dropFxHint').textContent = i ? DROP_FX[i-1].name+' · D to fire' : 'AUTO · D to fire';
@@ -2399,7 +2650,9 @@ function startTransition(){                                    // freeze the cur
 function setMode(i,silent){
   if(S.trans && i!==S.mode && S.transEnv<=0.001 && S.time>0.3) startTransition();   // cinematic switch
   S.mode=i; if(i===1||i===2||i===13) S.reseed=2;
+  composeProgramForMode(i);
   document.querySelectorAll('.mode').forEach((e,idx)=>e.classList.toggle('active',idx===i));
+  updateShaderUI(i);
   if(!silent) flashHint(`▸ ${MODES[i].name} — ${MODES[i].sub}`);
 }
 function setPalette(i){ S.palette=i; document.querySelectorAll('#palettes .pill').forEach((e,idx)=>e.classList.toggle('active',idx===i)); }
